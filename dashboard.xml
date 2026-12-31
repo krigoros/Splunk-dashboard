@@ -1,6 +1,6 @@
 <form version="1.1">
   <label>INV · Arbre des processus · Liste Classic</label>
-  <description>Sélectionnez un processus dans la liste pour afficher sa fiche, puis une ligne de la chronologie pour lire son XML. Pour une recherche manuelle, indiquez le nom Computer complet et cliquez sur Soumettre. Le mode « dernier » avec « auto » utilise les dernières minutes. Un GUID et une seconde Unix centrent la recherche sur un événement précis.</description>
+  <description>Sélectionnez un processus, puis un événement pour lire son XML. Cliquez sur Soumettre après avoir modifié les champs. Durée de 1 s à 24 h. Un nombre seul indique des secondes. Avec « auto », la recherche remonte depuis maintenant. Avec un repère Unix, elle couvre la durée indiquée de chaque côté de l’événement.</description>
   <fieldset autoRun="true" submitButton="true">
     <input type="text" token="pt_hote" searchWhenChanged="false">
       <label>Machine · Computer complet</label>
@@ -13,13 +13,9 @@
       <label>Seconde Unix ou auto</label>
       <default>auto</default>
     </input>
-    <input type="dropdown" token="pt_rayon" searchWhenChanged="false">
-      <label>Intervalle autour du repère</label>
-      <choice value="60">1 minute</choice>
-      <choice value="300">5 minutes</choice>
-      <choice value="900">15 minutes</choice>
-      <choice value="3600">1 heure</choice>
-      <default>300</default>
+    <input type="text" token="pt_rayon" searchWhenChanged="false">
+      <label>Intervalle ± · 30s, 7m, 2h</label>
+      <default>5m</default>
     </input>
     <input type="dropdown" token="pt_origine" searchWhenChanged="false">
       <label>Origine</label>
@@ -29,13 +25,15 @@
   </fieldset>
   <search id="cadre">
     <query>| makeresults
-| eval demande=lower(trim(urldecode("$pt_guid|u$"))), h=trim(urldecode("$pt_hote|u$")), origine=urldecode("$pt_origine|u$"), repere=trim(urldecode("$pt_repere|u$")), r=urldecode("$pt_rayon|u$")
-| eval rayon=tonumber(r), ancre=if(repere="auto",floor(now()),tonumber(repere))
+| eval demande=lower(trim(urldecode("$pt_guid|u$"))), h=trim(urldecode("$pt_hote|u$")), origine=urldecode("$pt_origine|u$"), repere=trim(urldecode("$pt_repere|u$")), r=lower(trim(urldecode("$pt_rayon|u$")))
+| eval format_ok=if(match(r,"^[1-9][0-9]{0,4}[ ]?(?:s|m|min|h)?\\z"),1,0)
+| eval rayon=if(format_ok=1,tonumber(replace(r,"[^0-9]",""))*case(match(r,"h\\z"),3600,match(r,"m(?:in)?\\z"),60,true(),1),0)
+| eval duree_ok=if(rayon&gt;=1 AND rayon&lt;=86400,1,0), ancre=if(repere="auto",floor(now()),tonumber(repere))
 | eval machine_valide=if(match(h,"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,253}\\z"),1,0),
  guid_valide=if((demande="dernier" AND repere="auto") OR (match(demande,"^(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|[{][a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}[}])\\z") AND trim(demande,"{}")!="00000000-0000-0000-0000-000000000000"),1,0),
  date_valide=if(repere="auto" OR (match(repere,"^[0-9]{10}\\z") AND ancre&gt;=now()-2592000 AND ancre&lt;=now()),1,0)
-| eval admissible=if(machine_valide=1 AND guid_valide=1 AND date_valide=1 AND origine="observe" AND in(r,"60","300","900","3600"),1,0)
-| eval poste=if(admissible=1,h,"__PT_INVALIDE__"), pivot=if(admissible=1,trim(demande,"{}"),"invalide"),
+| eval admissible=if(machine_valide=1 AND guid_valide=1 AND date_valide=1 AND origine="observe" AND duree_ok=1,1,0)
+| eval poste=if(admissible=1,h,"__PT_INVALIDE__"), pivot=if(admissible=1,trim(demande,"{}"),if(duree_ok=0,"duree_invalide","invalide")),
  debut=if(admissible=1,ancre-rayon,floor(now())-1), fin=if(admissible=1,min(floor(now())+1,ancre+rayon+1),floor(now()))
 | table poste pivot debut fin</query>
     <earliest>-1m</earliest>
@@ -54,11 +52,14 @@
       <unset token="pt_debut" />
       <unset token="pt_fin" />
       <set token="pt_echec">1</set>
+      <unset token="pt_voir_reseau" />
+      <unset token="pt_voir_dns" />
+      <unset token="pt_voir_fichiers" />
     </error>
   </search>
   <search id="serie">
     <query>(index="windows_computers" OR index="windows_servers") sourcetype="XmlWinEventLog" source="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" Computer="$pt_poste|u$"
-| where urldecode("$pt_pivot|u$")!="invalide" AND mvcount(inv_host)=1 AND lower(inv_host)=lower(urldecode("$pt_poste|u$")) AND mvcount(inv_origin)=1 AND inv_origin="observe"
+| where NOT in(urldecode("$pt_pivot|u$"),"invalide","duree_invalide") AND mvcount(inv_host)=1 AND lower(inv_host)=lower(urldecode("$pt_poste|u$")) AND mvcount(inv_origin)=1 AND inv_origin="observe"
  AND _time&gt;=tonumber(urldecode("$pt_debut|u$")) AND _time&lt;tonumber(urldecode("$pt_fin|u$"))
 | head 6001
 | eval code=tostring(inv_code), g0=lower(inv_process_guid), p0=lower(inv_parent_guid)
@@ -135,7 +136,8 @@
  | eval Enfants=mvmap(arcs,if(substr(arcs,1,36)=GUID,substr(arcs,38),null())), NbEnfants=coalesce(mvcount(Enfants),0),
   Copies=if(Volume&lt;=6000,Volume-Invalides-Uniques,0),
   Periode=strftime(debut,"%d/%m/%Y %H:%M:%S")." au ".strftime(fin,"%d/%m/%Y %H:%M:%S %z"),
-  Statut=case(Pivot="invalide","Vérifiez le nom Computer, le GUID et la seconde Unix des 30 derniers jours. Utilisez « dernier » avec « auto ».",
+  Statut=case(Pivot="duree_invalide","Durée incorrecte. Saisissez un entier de 1 s à 24 h, par exemple 30s, 7m ou 2h.",
+   Pivot="invalide","Vérifiez le nom Computer, le GUID et la seconde Unix des 30 derniers jours. Utilisez « dernier » avec « auto ».",
    Volume&gt;6000,"Plus de 6 000 événements sur la machine. Réduisez la durée pour afficher l’arbre.",
    Candidats&gt;200,"Plus de 200 processus candidats sur la machine. Réduisez la durée pour afficher l’arbre.",
    Volume=0,"Aucun événement pour cette machine sur cette période. Vérifiez le nom Computer complet et le repère.",
@@ -143,7 +145,7 @@
    DoutePivot=1,"Plusieurs identités pour le GUID demandé. Arbre masqué.",
    bouclePivot=1,"Cycle de filiation sur le pivot. Arbre masqué.",
    Noeuds=0,"Aucune observation de ce GUID dans la fenêtre.",
-   Ambigus+Cycles+Coupures&gt;0,"Des événements ou liens ont été écartés sur la machine. Voir les contrôles en bas de page.",
+   Ambigus+Cycles+Coupures&gt;0,"Sur la machine, ".Ambigus." processus ambigus, ".Cycles." cycles et ".Coupures." liens écartés dans cet intervalle.",
    Incomplets&gt;0,"Une création manque. Les liens reposent sur les GUID observés.",
    Invalides&gt;0,"Famille observée. Certains événements de la machine ne portent pas de GUID exploitable.",
    true(),"Famille observée dans la fenêtre. La collecte peut être partielle."),
@@ -161,6 +163,9 @@
     </done>
     <error>
       <set token="pt_echec">1</set>
+      <unset token="pt_voir_reseau" />
+      <unset token="pt_voir_dns" />
+      <unset token="pt_voir_fichiers" />
     </error>
   </search>
   <row depends="$pt_echec$">
@@ -271,7 +276,7 @@
       </table>
     </panel>
   </row>
-  <row>
+  <row depends="$pt_voir_reseau$">
     <panel>
       <title>Connexions · Sysmon 3</title>
       <table>
@@ -281,6 +286,18 @@
 | eventstats max(eval(if(type_pt="N" AND GUID=demande,1,0))) AS trouve
 | where GUID=if(trouve=1,demande,Pivot) | where type_pt="E" AND code="3" | sort 0 - _time
 | table Date Transport SourceIP SourcePort DestinationIP Port Sens</query>
+          <done>
+            <condition match="len('result.Date') &gt; 0">
+              <set token="pt_voir_reseau">1</set>
+            </condition>
+            <condition>
+              <unset token="pt_voir_reseau" />
+            </condition>
+          </done>
+          <error>
+            <unset token="pt_voir_reseau" />
+            <set token="pt_echec">1</set>
+          </error>
         </search>
         <option name="count">12</option>
         <option name="drilldown">none</option>
@@ -289,7 +306,7 @@
       </table>
     </panel>
   </row>
-  <row>
+  <row depends="$pt_voir_dns$">
     <panel>
       <title>Résolutions DNS · Sysmon 22</title>
       <table>
@@ -298,6 +315,18 @@
 | eval demande=lower(trim(urldecode("$pt_noeud|u$"),"{}"))
 | eventstats max(eval(if(type_pt="N" AND GUID=demande,1,0))) AS trouve
 | where GUID=if(trouve=1,demande,Pivot) | where type_pt="E" AND code="22" | sort 0 - _time | table Date NomDNS StatutDNS Reponse</query>
+          <done>
+            <condition match="len('result.Date') &gt; 0">
+              <set token="pt_voir_dns">1</set>
+            </condition>
+            <condition>
+              <unset token="pt_voir_dns" />
+            </condition>
+          </done>
+          <error>
+            <unset token="pt_voir_dns" />
+            <set token="pt_echec">1</set>
+          </error>
         </search>
         <option name="count">12</option>
         <option name="drilldown">none</option>
@@ -306,7 +335,7 @@
       </table>
     </panel>
   </row>
-  <row>
+  <row depends="$pt_voir_fichiers$">
     <panel>
       <title>Fichiers créés · Sysmon 11</title>
       <table>
@@ -315,6 +344,18 @@
 | eval demande=lower(trim(urldecode("$pt_noeud|u$"),"{}"))
 | eventstats max(eval(if(type_pt="N" AND GUID=demande,1,0))) AS trouve
 | where GUID=if(trouve=1,demande,Pivot) | where type_pt="E" AND code="11" | sort 0 - _time | table Date Fichier</query>
+          <done>
+            <condition match="len('result.Date') &gt; 0">
+              <set token="pt_voir_fichiers">1</set>
+            </condition>
+            <condition>
+              <unset token="pt_voir_fichiers" />
+            </condition>
+          </done>
+          <error>
+            <unset token="pt_voir_fichiers" />
+            <set token="pt_echec">1</set>
+          </error>
         </search>
         <option name="count">12</option>
         <option name="drilldown">none</option>
@@ -356,20 +397,6 @@
 | sort 1 priorite _time ID
 | eval Brut=if(type_pt="N","Ce parent est mentionné par un enfant. Aucun événement propre au parent dans la fenêtre.",Brut)
 | table Date code Brut</query>
-        </search>
-        <option name="count">12</option>
-        <option name="drilldown">none</option>
-        <option name="wrap">true</option>
-        <option name="rowNumbers">false</option>
-      </table>
-    </panel>
-  </row>
-  <row>
-    <panel>
-      <title>Contrôles sur la machine · les exclusions peuvent concerner d’autres processus</title>
-      <table>
-        <search base="serie">
-          <query>where type_pt="S" | table Volume Candidats Copies Invalides Ambigus Coupures Cycles Hauteur Collateraux</query>
         </search>
         <option name="count">12</option>
         <option name="drilldown">none</option>
