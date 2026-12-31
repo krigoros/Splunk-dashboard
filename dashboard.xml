@@ -1,0 +1,381 @@
+<form version="1.1">
+  <label>INV · Arbre des processus · Liste Classic</label>
+  <description>Sélectionnez un processus dans la liste pour afficher sa fiche, puis une ligne de la chronologie pour lire son XML. Pour une recherche manuelle, indiquez le nom Computer complet et cliquez sur Soumettre. Le mode « dernier » avec « auto » utilise les dernières minutes. Un GUID et une seconde Unix centrent la recherche sur un événement précis.</description>
+  <fieldset autoRun="true" submitButton="true">
+    <input type="text" token="pt_hote" searchWhenChanged="false">
+      <label>Machine · Computer complet</label>
+    </input>
+    <input type="text" token="pt_guid" searchWhenChanged="false">
+      <label>ProcessGuid ou dernier</label>
+      <default>dernier</default>
+    </input>
+    <input type="text" token="pt_repere" searchWhenChanged="false">
+      <label>Seconde Unix ou auto</label>
+      <default>auto</default>
+    </input>
+    <input type="dropdown" token="pt_rayon" searchWhenChanged="false">
+      <label>Intervalle autour du repère</label>
+      <choice value="60">1 minute</choice>
+      <choice value="300">5 minutes</choice>
+      <choice value="900">15 minutes</choice>
+      <choice value="3600">1 heure</choice>
+      <default>300</default>
+    </input>
+    <input type="dropdown" token="pt_origine" searchWhenChanged="false">
+      <label>Origine</label>
+      <choice value="observe">Sysmon observé</choice>
+      <default>observe</default>
+    </input>
+  </fieldset>
+  <search id="cadre">
+    <query>| makeresults
+| eval demande=lower(trim(urldecode("$pt_guid|u$"))), h=trim(urldecode("$pt_hote|u$")), origine=urldecode("$pt_origine|u$"), repere=trim(urldecode("$pt_repere|u$")), r=urldecode("$pt_rayon|u$")
+| eval rayon=tonumber(r), ancre=if(repere="auto",floor(now()),tonumber(repere))
+| eval machine_valide=if(match(h,"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,253}\\z"),1,0),
+ guid_valide=if((demande="dernier" AND repere="auto") OR (match(demande,"^(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|[{][a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}[}])\\z") AND trim(demande,"{}")!="00000000-0000-0000-0000-000000000000"),1,0),
+ date_valide=if(repere="auto" OR (match(repere,"^[0-9]{10}\\z") AND ancre&gt;=now()-2592000 AND ancre&lt;=now()),1,0)
+| eval admissible=if(machine_valide=1 AND guid_valide=1 AND date_valide=1 AND origine="observe" AND in(r,"60","300","900","3600"),1,0)
+| eval poste=if(admissible=1,h,"__PT_INVALIDE__"), pivot=if(admissible=1,trim(demande,"{}"),"invalide"),
+ debut=if(admissible=1,ancre-rayon,floor(now())-1), fin=if(admissible=1,min(floor(now())+1,ancre+rayon+1),floor(now()))
+| table poste pivot debut fin</query>
+    <earliest>-1m</earliest>
+    <latest>now</latest>
+    <done>
+      <set token="pt_poste">$result.poste$</set>
+      <set token="pt_pivot">$result.pivot$</set>
+      <set token="pt_debut">$result.debut$</set>
+      <set token="pt_fin">$result.fin$</set>
+      <set token="pt_noeud">pivot</set>
+      <set token="pt_piece">aucun</set>
+    </done>
+    <error>
+      <unset token="pt_poste" />
+      <unset token="pt_pivot" />
+      <unset token="pt_debut" />
+      <unset token="pt_fin" />
+      <set token="pt_echec">1</set>
+    </error>
+  </search>
+  <search id="serie">
+    <query>(index="windows_computers" OR index="windows_servers") sourcetype="XmlWinEventLog" source="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" Computer="$pt_poste|u$"
+| where urldecode("$pt_pivot|u$")!="invalide" AND mvcount(inv_host)=1 AND lower(inv_host)=lower(urldecode("$pt_poste|u$")) AND mvcount(inv_origin)=1 AND inv_origin="observe"
+ AND _time&gt;=tonumber(urldecode("$pt_debut|u$")) AND _time&lt;tonumber(urldecode("$pt_fin|u$"))
+| head 6001
+| eval code=tostring(inv_code), g0=lower(inv_process_guid), p0=lower(inv_parent_guid)
+| eval GUID=if(mvcount(inv_process_guid)=1 AND match(g0,"^(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|[{][a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}[}])\\z") AND trim(g0,"{}")!="00000000-0000-0000-0000-000000000000",trim(g0,"{}"),null()),
+ parent=if(code="1" AND mvcount(inv_parent_guid)=1 AND match(p0,"^(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|[{][a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}[}])\\z") AND trim(p0,"{}")!="00000000-0000-0000-0000-000000000000",trim(p0,"{}"),null())
+| eval type_pt="E", ID=sha256(tostring(_time)."|".coalesce(GUID,"?")."|".coalesce(code,"?")."|".coalesce(_raw,"")), Date=strftime(_time,"%d/%m/%Y %H:%M:%S.%3N %z")
+| appendpipe [ stats count AS total count(eval(isnull(GUID) OR coalesce(mvcount(code),0)!=1)) AS rejetes
+ | eval GUID="!", type_pt="B", ID="!" ]
+| eventstats max(total) AS recus max(rejetes) AS invalides
+| where type_pt="B" OR (recus&lt;=6000 AND isnotnull(GUID) AND mvcount(code)=1)
+| dedup ID
+| eval ImagePT=inv_image, PidPT=tostring(inv_pid), ComptePT=inv_user, Commande=CommandLine, Empreinte=Hashes,
+ Integrite=IntegrityLevel, Repertoire=CurrentDirectory, ImageParent=inv_parent_image, PidParent=tostring(ParentProcessId), CompteParent=ParentUser,
+ SourceIP=inv_src_ip, DestinationIP=inv_dest_ip, Port=inv_dest_port, Transport=Protocol, Sens=Initiated,
+ NomDNS=inv_dns, Reponse=QueryResults, StatutDNS=QueryStatus, Fichier=coalesce(inv_fichier,TargetObject), Brut=_raw
+| eval Activite=case(code="1","Création",code="3","Connexion",code="5","Fin",code="11","Fichier",code="22","DNS",code="2","Date du fichier",code="12","Registre · création ou suppression",code="13","Registre · écriture",code="15","Flux de fichier",code="18","Canal nommé",true(),"Sysmon ".code),
+ Objet=case(code="1",Commande,code="3",coalesce(DestinationIP,"?").":".coalesce(tostring(Port),"?"),code="22",NomDNS,isnotnull(Fichier),Fichier,true(),coalesce(PipeName,ImagePT))
+| fields type_pt _time Date ID GUID parent code Activite Objet Brut ImagePT PidPT ComptePT Commande Empreinte Integrite Repertoire ImageParent PidParent CompteParent SourceIP SourcePort DestinationIP Port Transport Sens NomDNS Reponse StatutDNS Fichier recus invalides
+| appendpipe [ where type_pt="E" AND code="1" AND isnotnull(parent)
+ | eval GUID=parent, type_pt="D", mention_image=ImageParent, mention_pid=PidParent, mention_compte=CompteParent, mention_le=_time
+ | fields GUID type_pt mention_image mention_pid mention_compte mention_le recus invalides
+ | fields - _time _raw ]
+| appendpipe [
+ stats count(eval(type_pt="E")) AS Evenements count(eval(type_pt="D")) AS Mentions
+ count(eval(code="1")) AS Creations count(eval(code="3")) AS Connexions count(eval(code="11")) AS Fichiers count(eval(code="22")) AS DNS
+ min(eval(if(code="1",_time,null()))) AS naissance max(eval(if(code="5",_time,null()))) AS terminaison min(eval(if(type_pt="E",_time,null()))) AS premier
+ values(parent) AS Parent values(ImagePT) AS images values(PidPT) AS pids values(ComptePT) AS comptes
+ values(eval(if(code="1",Commande,null()))) AS Ligne values(eval(if(code="1",Empreinte,null()))) AS HashesPT
+ values(eval(if(code="1",Integrite,null()))) AS NiveauIntegrite values(eval(if(code="1",Repertoire,null()))) AS Dossier
+ values(mention_image) AS images_d values(mention_pid) AS pids_d values(mention_compte) AS comptes_d min(mention_le) AS declare
+ max(recus) AS Volume max(invalides) AS Invalides BY GUID
+ | eventstats max(naissance) AS recente
+ | eventstats values(eval(if(isnotnull(naissance) AND naissance=recente,GUID,null()))) AS derniers
+ | eval demandePT=urldecode("$pt_pivot|u$"), Pivot=if(demandePT="dernier",coalesce(mvindex(derniers,0),"absent"),demandePT), debut=tonumber(urldecode("$pt_debut|u$")), fin=tonumber(urldecode("$pt_fin|u$"))
+ | fields - recente derniers demandePT
+ | eventstats sum(Evenements) AS Uniques
+ | where GUID="!" OR Creations&gt;0 OR Mentions&gt;0 OR GUID=Pivot
+ | eval Ambigu=if(Creations&gt;1 OR mvcount(Parent)&gt;1 OR mvcount(images)&gt;1 OR mvcount(pids)&gt;1 OR mvcount(images_d)&gt;1 OR mvcount(pids_d)&gt;1
+  OR (isnotnull(pids) AND isnotnull(pids_d) AND pids!=pids_d)
+  OR (isnotnull(images) AND isnotnull(images_d) AND lower(images)!=lower(images_d)),1,0)
+ | eventstats count(eval(GUID!="!")) AS Candidats sum(Ambigu) AS Ambigus max(eval(if(GUID=Pivot,Ambigu,0))) AS DoutePivot
+ | where GUID="!" OR (Candidats&lt;=200 AND Ambigu=0)
+ | eventstats values(eval(if(GUID!="!",GUID."=".coalesce(tostring(naissance),"-")."=".coalesce(tostring(terminaison),"-"),null()))) AS ages
+ | eval rang=if(isnotnull(Parent),mvfind(ages,"^".Parent."="),null()), age=if(isnotnull(rang),split(mvindex(ages,rang),"="),null()),
+  parent_debut=tonumber(mvindex(age,1)), parent_fin=tonumber(mvindex(age,2)),
+  refuse=if(isnotnull(Parent) AND (isnull(rang) OR parent_debut&gt;naissance OR parent_fin&lt;naissance OR parent_fin&lt;parent_debut),1,0),
+  pere=if(refuse=0,Parent,null())
+ | fields - ages age rang parent_debut parent_fin
+ | eventstats values(eval(if(GUID!="!",GUID."=".coalesce(pere,"-"),null()))) AS annuaire sum(refuse) AS Coupures
+ | eval trajet=GUID, curseur=GUID, cycle=0, tours=mvrange(0,min(200,max(1,Candidats)))
+ | foreach mode=multivalue tours [
+    eval i=if(&lt;&lt;ITEM&gt;&gt;&gt;=0 AND curseur!="-",mvfind(annuaire,"^".curseur."="),null()),
+     suivant=if(isnotnull(i),substr(mvindex(annuaire,i),38),"-"),
+     cycle=if(suivant!="-" AND match(trajet,suivant),1,cycle),
+     curseur=if(cycle=1,"-",suivant), trajet=if(curseur="-",trajet,curseur."/".trajet)
+   ]
+ | fields - annuaire i tours suivant curseur
+ | eventstats values(eval(if(GUID=Pivot AND cycle=0,trajet,null()))) AS cheminPivot
+  values(eval(if(GUID=Pivot,pere,null()))) AS perePivot max(eval(if(GUID=Pivot,cycle,0))) AS bouclePivot sum(cycle) AS Cycles
+ | eval membre=if(GUID!="!" AND cycle=0 AND substr(trajet,1,36)=substr(cheminPivot,1,36),1,0)
+ | where GUID="!" OR membre=1
+ | eval Relation=case(GUID="!",null(),GUID=Pivot,"Pivot",match(cheminPivot,GUID),"Ancêtre",match(trajet,Pivot),"Descendant",pere=perePivot,"Fratrie",true(),"Autre branche"),
+  Preuve=case(Creations=0 AND Mentions&gt;0,"Parent déclaré",Creations=0,"Activité seule",refuse=1,"Lien refusé",isnull(Parent),"Parent inconnu",true(),"Création"),
+  Image=coalesce(images,images_d,"Image inconnue"), PID=coalesce(pids,pids_d,"?"), Compte=coalesce(comptes,comptes_d,"Non observé"),
+  Nom=mvindex(split(replace(Image,"\\\\","/"),"/"),-1), Profondeur=mvcount(split(trajet,"/"))-1,
+  Libelle=if(GUID=Pivot,"[Pivot] ","").Nom." · ".PID,
+  Processus=if(Profondeur=0,"",replace(replace(trajet,"[a-f0-9-]{36}/","·  "),"[a-f0-9-]{36}","")."└ ").Libelle,
+  Creation=coalesce(strftime(naissance,"%d/%m/%Y %H:%M:%S.%3N %z"),"Non observée"), Fin=coalesce(strftime(terminaison,"%d/%m/%Y %H:%M:%S.%3N %z"),"Non observée"),
+  Vie=case(isnull(naissance),"Création absente",isnull(terminaison),"Fin non observée",terminaison&lt;naissance,"Ordre incohérent",true(),tostring(round(terminaison-naissance,3))." s"),
+  Repere=floor(coalesce(naissance,premier,declare)), Machine=urldecode("$pt_poste|u$")
+ | eventstats sum(membre) AS Noeuds count(eval(membre=1 AND Creations=1)) AS Observes count(eval(membre=1 AND Creations=0)) AS Incomplets
+  sum(Evenements) AS Activites max(Profondeur) AS Hauteur count(eval(Relation="Autre branche" OR Relation="Fratrie")) AS Collateraux
+  values(eval(if(membre=1 AND isnotnull(pere),pere."=".GUID,null()))) AS arcs
+ | eval Enfants=mvmap(arcs,if(substr(arcs,1,36)=GUID,substr(arcs,38),null())), NbEnfants=coalesce(mvcount(Enfants),0),
+  Copies=if(Volume&lt;=6000,Volume-Invalides-Uniques,0),
+  Periode=strftime(debut,"%d/%m/%Y %H:%M:%S")." au ".strftime(fin,"%d/%m/%Y %H:%M:%S %z"),
+  Statut=case(Pivot="invalide","Vérifiez le nom Computer, le GUID et la seconde Unix des 30 derniers jours. Utilisez « dernier » avec « auto ».",
+   Volume&gt;6000,"Plus de 6 000 événements sur la machine. Réduisez la durée pour afficher l’arbre.",
+   Candidats&gt;200,"Plus de 200 processus candidats sur la machine. Réduisez la durée pour afficher l’arbre.",
+   Volume=0,"Aucun événement pour cette machine sur cette période. Vérifiez le nom Computer complet et le repère.",
+   Pivot="absent","Aucune création dans cet intervalle. Augmentez la durée ou indiquez un GUID avec sa seconde Unix.",
+   DoutePivot=1,"Plusieurs identités pour le GUID demandé. Arbre masqué.",
+   bouclePivot=1,"Cycle de filiation sur le pivot. Arbre masqué.",
+   Noeuds=0,"Aucune observation de ce GUID dans la fenêtre.",
+   Ambigus+Cycles+Coupures&gt;0,"Des événements ou liens ont été écartés sur la machine. Voir les contrôles en bas de page.",
+   Incomplets&gt;0,"Une création manque. Les liens reposent sur les GUID observés.",
+   Invalides&gt;0,"Famille observée. Certains événements de la machine ne portent pas de GUID exploitable.",
+   true(),"Famille observée dans la fenêtre. La collecte peut être partielle."),
+  type_pt=if(GUID="!","S","N")
+ | fields - arcs
+]
+| eventstats max(eval(if(type_pt="N",1,0))) AS inclus values(eval(if(type_pt="N",Pivot,null()))) AS choix BY GUID
+| where type_pt="S" OR type_pt="N" OR (type_pt="E" AND inclus=1)
+| eval Pivot=coalesce(Pivot,choix)
+| table type_pt GUID Pivot Machine Periode Statut Noeuds Observes Incomplets Activites Hauteur Collateraux Copies Invalides Ambigus Coupures Cycles Candidats Volume trajet pere Parent Enfants NbEnfants Relation Preuve Nom PID Libelle Processus Profondeur Creation Fin Vie Repere Image Compte Ligne HashesPT NiveauIntegrite Dossier Evenements Connexions Fichiers DNS _time Date ID code Activite Objet Brut ImagePT PidPT ComptePT Commande Empreinte Integrite Repertoire ImageParent PidParent CompteParent SourceIP SourcePort DestinationIP Port Transport Sens NomDNS Reponse StatutDNS Fichier</query>
+    <earliest>$pt_debut$</earliest>
+    <latest>$pt_fin$</latest>
+    <done>
+      <unset token="pt_echec" />
+    </done>
+    <error>
+      <set token="pt_echec">1</set>
+    </error>
+  </search>
+  <row depends="$pt_echec$">
+    <panel>
+      <title>Recherche interrompue</title>
+      <html>
+        <p>Consulter l’inspecteur de recherche et les permissions du périmètre Sysmon.</p>
+      </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Périmètre de l’investigation</title>
+      <table>
+        <search base="serie">
+          <query>where type_pt="S" | table Statut Machine Periode Noeuds Observes Incomplets Activites</query>
+        </search>
+        <option name="count">12</option>
+        <option name="drilldown">none</option>
+        <option name="wrap">true</option>
+        <option name="rowNumbers">false</option>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Arborescence · sélectionnez une ligne</title>
+      <table>
+        <search base="serie">
+          <query>where type_pt="N" | sort 0 trajet | table Processus Relation Preuve GUID</query>
+        </search>
+        <option name="count">15</option>
+        <option name="drilldown">row</option>
+        <option name="wrap">true</option>
+        <option name="rowNumbers">false</option>
+        <format type="color" field="Relation">
+          <colorPalette type="map">{"Pivot": "#FFD3A4", "Ancêtre": "#CEE3FA", "Descendant": "#C2EEE0", "Fratrie": "#EBDCF9", "Autre branche": "#EBDCF9"}</colorPalette>
+        </format>
+        <drilldown>
+          <set token="pt_noeud">$row.GUID$</set>
+          <set token="pt_piece">aucun</set>
+        </drilldown>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Processus sélectionné · cycle de vie</title>
+      <table>
+        <search base="serie">
+          <query>where type_pt="N" OR type_pt="E"
+| eval demande=lower(trim(urldecode("$pt_noeud|u$"),"{}"))
+| eventstats max(eval(if(type_pt="N" AND GUID=demande,1,0))) AS trouve
+| where GUID=if(trouve=1,demande,Pivot) | where type_pt="N" | table Nom PID Compte Relation Preuve Creation Fin Vie NbEnfants Evenements</query>
+        </search>
+        <option name="count">12</option>
+        <option name="drilldown">none</option>
+        <option name="wrap">true</option>
+        <option name="rowNumbers">false</option>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Contexte d’exécution · données observées ou déclarées</title>
+      <table>
+        <search base="serie">
+          <query>where type_pt="N" OR type_pt="E"
+| eval demande=lower(trim(urldecode("$pt_noeud|u$"),"{}"))
+| eventstats max(eval(if(type_pt="N" AND GUID=demande,1,0))) AS trouve
+| where GUID=if(trouve=1,demande,Pivot) | where type_pt="N"
+| eval Chemin=Image, Commande=coalesce(Ligne,"Non observée"), Empreintes=coalesce(HashesPT,"Non observées"), Integrite=coalesce(NiveauIntegrite,"Non observée"),
+ Repertoire=coalesce(Dossier,"Non observé"), ParentGUID=coalesce(Parent,"Non observé"), ParentRelie=coalesce(pere,"Aucun lien retenu")
+| table Chemin Commande Empreintes Integrite Repertoire GUID ParentGUID ParentRelie
+| transpose 0 column_name=Attribut | rename "row 1" AS Valeur</query>
+        </search>
+        <option name="count">12</option>
+        <option name="drilldown">none</option>
+        <option name="wrap">true</option>
+        <option name="rowNumbers">false</option>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Recentrer l’arbre ou ouvrir la liste sur ce processus</title>
+      <table>
+        <search base="serie">
+          <query>where type_pt="N" OR type_pt="E"
+| eval demande=lower(trim(urldecode("$pt_noeud|u$"),"{}"))
+| eventstats max(eval(if(type_pt="N" AND GUID=demande,1,0))) AS trouve
+| where GUID=if(trouve=1,demande,Pivot) | where type_pt="N"
+| eval Recentrer="Nouvel arbre", Classique="Liste Classic"
+| table Recentrer Classique GUID Machine Repere</query>
+        </search>
+        <option name="count">12</option>
+        <option name="drilldown">cell</option>
+        <option name="wrap">true</option>
+        <option name="rowNumbers">false</option>
+        <drilldown>
+          <condition field="Recentrer">
+            <link target="_blank">/app/search/pt_arbre?form.pt_guid=$row.GUID|u$&amp;form.pt_hote=$row.Machine|u$&amp;form.pt_repere=$row.Repere|u$&amp;form.pt_origine=observe&amp;form.pt_rayon=$pt_rayon|u$</link>
+          </condition>
+          <condition field="Classique">
+            <link target="_blank">/app/search/pt_filiation?form.pt_guid=$row.GUID|u$&amp;form.pt_hote=$row.Machine|u$&amp;form.pt_repere=$row.Repere|u$&amp;form.pt_origine=observe&amp;form.pt_rayon=$pt_rayon|u$</link>
+          </condition>
+        </drilldown>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Connexions · Sysmon 3</title>
+      <table>
+        <search base="serie">
+          <query>where type_pt="N" OR type_pt="E"
+| eval demande=lower(trim(urldecode("$pt_noeud|u$"),"{}"))
+| eventstats max(eval(if(type_pt="N" AND GUID=demande,1,0))) AS trouve
+| where GUID=if(trouve=1,demande,Pivot) | where type_pt="E" AND code="3" | sort 0 - _time
+| table Date Transport SourceIP SourcePort DestinationIP Port Sens</query>
+        </search>
+        <option name="count">12</option>
+        <option name="drilldown">none</option>
+        <option name="wrap">true</option>
+        <option name="rowNumbers">false</option>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Résolutions DNS · Sysmon 22</title>
+      <table>
+        <search base="serie">
+          <query>where type_pt="N" OR type_pt="E"
+| eval demande=lower(trim(urldecode("$pt_noeud|u$"),"{}"))
+| eventstats max(eval(if(type_pt="N" AND GUID=demande,1,0))) AS trouve
+| where GUID=if(trouve=1,demande,Pivot) | where type_pt="E" AND code="22" | sort 0 - _time | table Date NomDNS StatutDNS Reponse</query>
+        </search>
+        <option name="count">12</option>
+        <option name="drilldown">none</option>
+        <option name="wrap">true</option>
+        <option name="rowNumbers">false</option>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Fichiers créés · Sysmon 11</title>
+      <table>
+        <search base="serie">
+          <query>where type_pt="N" OR type_pt="E"
+| eval demande=lower(trim(urldecode("$pt_noeud|u$"),"{}"))
+| eventstats max(eval(if(type_pt="N" AND GUID=demande,1,0))) AS trouve
+| where GUID=if(trouve=1,demande,Pivot) | where type_pt="E" AND code="11" | sort 0 - _time | table Date Fichier</query>
+        </search>
+        <option name="count">12</option>
+        <option name="drilldown">none</option>
+        <option name="wrap">true</option>
+        <option name="rowNumbers">false</option>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Chronologie du processus · sélectionnez une ligne pour lire son XML</title>
+      <table>
+        <search base="serie">
+          <query>where type_pt="N" OR type_pt="E"
+| eval demande=lower(trim(urldecode("$pt_noeud|u$"),"{}"))
+| eventstats max(eval(if(type_pt="N" AND GUID=demande,1,0))) AS trouve
+| where GUID=if(trouve=1,demande,Pivot) | where type_pt="E" | sort 0 _time ID | table Date code Activite Objet ID</query>
+        </search>
+        <option name="count">12</option>
+        <option name="drilldown">row</option>
+        <option name="wrap">true</option>
+        <option name="rowNumbers">false</option>
+        <drilldown>
+          <set token="pt_piece">$row.ID$</set>
+        </drilldown>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>XML du processus · création par défaut ou événement choisi dans la chronologie</title>
+      <table>
+        <search base="serie">
+          <query>where type_pt="N" OR type_pt="E"
+| eval demande=lower(trim(urldecode("$pt_noeud|u$"),"{}"))
+| eventstats max(eval(if(type_pt="N" AND GUID=demande,1,0))) AS trouve
+| where GUID=if(trouve=1,demande,Pivot)
+| eval priorite=case(type_pt="E" AND ID=urldecode("$pt_piece|u$"),0,type_pt="E" AND code="1",1,type_pt="E",2,true(),3)
+| sort 1 priorite _time ID
+| eval Brut=if(type_pt="N","Ce parent est mentionné par un enfant. Aucun événement propre au parent dans la fenêtre.",Brut)
+| table Date code Brut</query>
+        </search>
+        <option name="count">12</option>
+        <option name="drilldown">none</option>
+        <option name="wrap">true</option>
+        <option name="rowNumbers">false</option>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Contrôles sur la machine · les exclusions peuvent concerner d’autres processus</title>
+      <table>
+        <search base="serie">
+          <query>where type_pt="S" | table Volume Candidats Copies Invalides Ambigus Coupures Cycles Hauteur Collateraux</query>
+        </search>
+        <option name="count">12</option>
+        <option name="drilldown">none</option>
+        <option name="wrap">true</option>
+        <option name="rowNumbers">false</option>
+      </table>
+    </panel>
+  </row>
+</form>
