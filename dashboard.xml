@@ -120,7 +120,7 @@
   values(eval(if(GUID=Pivot,pere,null()))) AS perePivot max(eval(if(GUID=Pivot,cycle,0))) AS bouclePivot sum(cycle) AS Cycles
  | eval membre=if(GUID!="!" AND cycle=0 AND substr(trajet,1,36)=substr(cheminPivot,1,36),1,0)
  | where GUID="!" OR membre=1
- | eval Relation=case(GUID="!",null(),GUID=Pivot,"Pivot",match(cheminPivot,GUID),"Ancêtre",match(trajet,Pivot),"Descendant",pere=perePivot,"Fratrie",true(),"Autre branche"),
+ | eval Relation=case(GUID="!",null(),GUID=Pivot,"Pivot",GUID=perePivot,"Parent",match(cheminPivot,GUID),"Parent indirect",match(trajet,Pivot),"Descendant",pere=perePivot,"Frère",true(),"Autre branche"),
   Preuve=case(Creations=0 AND Mentions&gt;0,"Parent déclaré",Creations=0,"Activité seule",refuse=1,"Lien refusé",isnull(Parent),"Parent inconnu",true(),"Création"),
   Image=coalesce(images,images_d,"Image inconnue"), PID=coalesce(pids,pids_d,"?"), Compte=coalesce(comptes,comptes_d,"Non observé"),
   Nom=mvindex(split(replace(Image,"\\\\","/"),"/"),-1), Profondeur=mvcount(split(trajet,"/"))-1,
@@ -130,7 +130,7 @@
   Vie=case(isnull(naissance),"Création absente",isnull(terminaison),"Fin non observée",terminaison&lt;naissance,"Ordre incohérent",true(),tostring(round(terminaison-naissance,3))." s"),
   Repere=floor(coalesce(naissance,premier,declare)), Machine=urldecode("$pt_poste|u$")
  | eventstats sum(membre) AS Noeuds count(eval(membre=1 AND Creations=1)) AS Observes count(eval(membre=1 AND Creations=0)) AS Incomplets
-  sum(Evenements) AS Activites max(Profondeur) AS Hauteur count(eval(Relation="Autre branche" OR Relation="Fratrie")) AS Collateraux
+  sum(Evenements) AS Activites max(Profondeur) AS Hauteur count(eval(Relation="Autre branche" OR Relation="Frère")) AS Collateraux
   values(eval(if(membre=1 AND isnotnull(pere),pere."=".GUID,null()))) AS arcs
  | eval Enfants=mvmap(arcs,if(substr(arcs,1,36)=GUID,substr(arcs,38),null())), NbEnfants=coalesce(mvcount(Enfants),0),
   Copies=if(Volume&lt;=6000,Volume-Invalides-Uniques,0),
@@ -197,7 +197,7 @@
         <option name="wrap">true</option>
         <option name="rowNumbers">false</option>
         <format type="color" field="Relation">
-          <colorPalette type="map">{"Pivot": "#FFD3A4", "Ancêtre": "#CEE3FA", "Descendant": "#C2EEE0", "Fratrie": "#EBDCF9", "Autre branche": "#EBDCF9"}</colorPalette>
+          <colorPalette type="map">{"Pivot": "#FFD3A4", "Parent": "#CEE3FA", "Parent indirect": "#CEE3FA", "Descendant": "#C2EEE0", "Frère": "#EBDCF9", "Autre branche": "#EBDCF9"}</colorPalette>
         </format>
         <drilldown>
           <set token="pt_noeud">$row.GUID$</set>
